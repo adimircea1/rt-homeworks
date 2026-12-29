@@ -22,8 +22,16 @@
 //
 // Placa: ESP32C3 Dev Module, USB CDC On Boot: Enabled. Serial Monitor: 115200 baud.
 
+#include <string.h>
+
 #include "config.h"
 #include "connection.h"
+
+const UBaseType_t kControlPrio = 4;
+const UBaseType_t kOutputPrio = 3;
+const UBaseType_t kSporadicPrio = 2;
+const uint32_t kStackBytes = 4096;
+const UBaseType_t kButtonQueueLength = 10;
 
 // Fazele semaforului (vezi tabelul și diagrama din README.md). Numele din
 // PHASE_NAMES sunt cele din mesajul "lights", în aceeași ordine ca în enum.
@@ -44,6 +52,28 @@ const char* const LIGHT_NAMES[] = {"RED", "YELLOW", "GREEN"};
 //   Mutexul se ține cât mai puțin: în el doar citiți sau scrieți câmpurile
 //   (eventual copiați starea într-o variabilă locală). Fără mqtt_publish(),
 //   Serial sau așteptări cât timp țineți mutexul.
+struct semaphore_state {
+    enum Phase phase;
+    uint32_t phase_start_ms;
+    bool request;
+};
+
+struct press {
+    uint32_t arrival_ms;
+    bool from_board;
+};
+
+static struct semaphore_state g_state = {CAR_GREEN, 0, false};
+static SemaphoreHandle_t g_state_mutex = NULL;
+static SemaphoreHandle_t g_serial_mutex = NULL;
+static QueueHandle_t g_button_queue = NULL;
+static uint32_t g_t0 = 0;
+
+static void print_line(const char* line) {
+    xSemaphoreTake(g_serial_mutex, portMAX_DELAY);
+    Serial.print(line);
+    xSemaphoreGive(g_serial_mutex);
+}
 
 // TODO 1: TASK PERIODIC DE CONTROL, cu perioada CONTROL_PERIOD_MS.
 //   La fiecare job, cu mutexul luat, decide dacă faza curentă s-a terminat și
@@ -57,6 +87,48 @@ const char* const LIGHT_NAMES[] = {"RED", "YELLOW", "GREEN"};
 //   mutexul, afișează pe Serial faza nouă, dacă s-a schimbat.
 //   Eliberările respectă grila r_k = r_0 + kT: așteptare absolută (xTaskDelayUntil).
 //   Durata unei faze se măsoară cu un timp monoton (millis()), nu cu epoch_ms().
+static enum Phase next_phase(enum Phase phase, uint32_t elapsed_ms, bool request) {
+    switch (phase) {
+        case CAR_GREEN:
+            return (elapsed_ms >= CAR_GREEN_MIN_MS && request) ? CAR_YELLOW : CAR_GREEN;
+        case CAR_YELLOW:
+            return elapsed_ms >= CAR_YELLOW_MS ? ALL_RED : CAR_YELLOW;
+        case ALL_RED:
+            return elapsed_ms >= ALL_RED_MS ? PED_GREEN : ALL_RED;
+        case PED_GREEN:
+            return elapsed_ms >= PED_GREEN_MS ? CAR_GREEN : PED_GREEN;
+    }
+    return phase;
+}
+
+static void control_task(void* arg) {
+    (void)arg;
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+        uint32_t now = millis();
+        enum Phase before = g_state.phase;
+        uint32_t elapsed_ms = now - g_state.phase_start_ms;
+        enum Phase next = next_phase(before, elapsed_ms, g_state.request);
+        if (next != before) {
+            g_state.phase = next;
+            g_state.phase_start_ms = now;
+            if (next == PED_GREEN) {
+                g_state.request = false;
+            }
+        }
+        xSemaphoreGive(g_state_mutex);
+
+        if (next != before) {
+            char line[128];
+            snprintf(line, sizeof(line), "[control  t=%7lu ms] %s -> %s, după %lu ms\n", (unsigned long)(now - g_t0),
+                     PHASE_NAMES[before], PHASE_NAMES[next], (unsigned long)elapsed_ms);
+            print_line(line);
+        }
+
+        xTaskDelayUntil(&last, pdMS_TO_TICKS(CONTROL_PERIOD_MS));
+    }
+}
 
 // TODO 2: TASK PERIODIC DE IEȘIRE, cu perioada OUTPUT_PERIOD_MS.
 //   La fiecare job:
@@ -69,6 +141,52 @@ const char* const LIGHT_NAMES[] = {"RED", "YELLOW", "GREEN"};
 //   - aprinde LED-ul de pe placă (LED_PIN, aprins pe LOW) cât timp lampa
 //     AȘTEPTAȚI este aprinsă
 //   Așteptare absolută (xTaskDelayUntil), ca și la taskul de control.
+static enum Light car_light(enum Phase phase) {
+    switch (phase) {
+        case CAR_GREEN:
+            return GREEN;
+        case CAR_YELLOW:
+            return YELLOW;
+        default:
+            return RED;
+    }
+}
+
+static enum Light pedestrian_light(enum Phase phase) {
+    return phase == PED_GREEN ? GREEN : RED;
+}
+
+static uint32_t pedestrian_seconds(enum Phase phase, uint32_t elapsed_ms) {
+    if (phase != PED_GREEN || elapsed_ms >= PED_GREEN_MS) {
+        return 0;
+    }
+    return (PED_GREEN_MS - elapsed_ms + 999) / 1000;
+}
+
+static void output_task(void* arg) {
+    (void)arg;
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+        struct semaphore_state state = g_state;
+        xSemaphoreGive(g_state_mutex);
+
+        uint32_t elapsed_ms = millis() - state.phase_start_ms;
+        enum Light car = car_light(state.phase);
+        enum Light pedestrian = pedestrian_light(state.phase);
+        uint32_t seconds = pedestrian_seconds(state.phase, elapsed_ms);
+
+        digitalWrite(LED_PIN, state.request ? LOW : HIGH);
+
+        char text[96];
+        snprintf(text, sizeof(text), "%s;%lld;%s;%s;%s;%d;%lu", DEVICE_ID, (long long)epoch_ms(),
+                 PHASE_NAMES[state.phase], LIGHT_NAMES[car], LIGHT_NAMES[pedestrian], state.request ? 1 : 0,
+                 (unsigned long)seconds);
+        mqtt_publish("lights", text);
+
+        xTaskDelayUntil(&last, pdMS_TO_TICKS(OUTPUT_PERIOD_MS));
+    }
+}
 
 // TODO 3: TASK SPORADIC, tratează apăsările butonului pentru pietoni.
 //   Apăsările vin din două surse, în aceeași coadă (coada butonului):
@@ -85,6 +203,37 @@ const char* const LIGHT_NAMES[] = {"RED", "YELLOW", "GREEN"};
 //     și afișează pe Serial că a acceptat-o
 //   Momentul sosirii se ia când apăsarea intră în coadă (în ISR sau în
 //   command_received()), nu când o preia taskul, și se pune în elementul cozii.
+static void sporadic_task(void* arg) {
+    (void)arg;
+    bool accepted = false;
+    uint32_t last_ms = 0;
+    for (;;) {
+        struct press press;
+        xQueueReceive(g_button_queue, &press, portMAX_DELAY);
+
+        char line[160];
+        const char* source = press.from_board ? "BOOT" : "dashboard";
+        uint32_t since_last_ms = press.arrival_ms - last_ms;
+        if (accepted && since_last_ms < MIN_INTERARRIVAL_MS) {
+            snprintf(line, sizeof(line),
+                     "[sporadic t=%7lu ms] apăsare respinsă (%s): la %lu ms după ultima acceptată (minim %lu ms)\n",
+                     (unsigned long)(millis() - g_t0), source, (unsigned long)since_last_ms,
+                     (unsigned long)MIN_INTERARRIVAL_MS);
+            print_line(line);
+            continue;
+        }
+        accepted = true;
+        last_ms = press.arrival_ms;
+
+        xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+        g_state.request = true;
+        xSemaphoreGive(g_state_mutex);
+
+        snprintf(line, sizeof(line), "[sporadic t=%7lu ms] apăsare acceptată (%s): cerere înregistrată\n",
+                 (unsigned long)(millis() - g_t0), source);
+        print_line(line);
+    }
+}
 
 // TODO 3: RUTINA DE ÎNTRERUPERE a butonului BOOT, înregistrată în setup() cu
 //   attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), button_isr, FALLING).
@@ -92,13 +241,28 @@ const char* const LIGHT_NAMES[] = {"RED", "YELLOW", "GREEN"};
 //   Fără Serial, fără mqtt_publish(), fără mutex. Se declară cu IRAM_ATTR:
 //
 //   void IRAM_ATTR button_isr(void) { ... }
+void IRAM_ATTR button_isr(void) {
+    struct press press = {(uint32_t)(xTaskGetTickCountFromISR() * portTICK_PERIOD_MS), true};
+    BaseType_t woken = pdFALSE;
+    xQueueSendFromISR(g_button_queue, &press, &woken);
+    portYIELD_FROM_ISR(woken);
+}
 
 // Apelată de clientul MQTT pentru fiecare comandă primită (vezi connection.h).
 void command_received(const char* text) {
-    Serial.printf("[mqtt] comandă primită: %s\n", text);
+    struct press press = {(uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS), false};
+    char line[128];
+    snprintf(line, sizeof(line), "[mqtt] comandă primită: %s\n", text);
+    print_line(line);
     // TODO 3: "BUTTON" merge în coada butonului (o apăsare, la fel ca cea din
     //   ISR), fără să vă blocați (timeout 0). Celelalte comenzi se ignoră:
     //   în această temă placa nu are alte comenzi.
+    if (strcmp(text, "BUTTON") != 0) {
+        return;
+    }
+    if (xQueueSend(g_button_queue, &press, 0) != pdTRUE) {
+        print_line("[mqtt] coada butonului plină, apăsare pierdută\n");
+    }
 }
 
 void setup() {
@@ -124,6 +288,11 @@ void setup() {
     //   butonului (xQueueCreate). Înainte de mqtt_start(): de acolo încolo pot
     //   sosi comenzi, iar command_received() pune "BUTTON" în coadă.
     //   Notați și momentul intrării în faza inițială (CAR_GREEN).
+    g_serial_mutex = xSemaphoreCreateMutex();
+    g_state_mutex = xSemaphoreCreateMutex();
+    g_button_queue = xQueueCreate(kButtonQueueLength, sizeof(struct press));
+    g_t0 = millis();
+    g_state.phase_start_ms = g_t0;
 
     mqtt_start();
 
@@ -131,6 +300,14 @@ void setup() {
     //   întreruperea butonului (attachInterrupt). Alegeți prioritățile între
     //   2 și 19 (peste loopTask, sub taskurile sistemului); pentru cele două
     //   taskuri periodice, după regula Rate Monotonic. Stiva, în octeți: cel puțin 4096.
+    char line[128];
+    snprintf(line, sizeof(line), "taskuri: control (prioritate %u), ieșire (%u), sporadic (%u); faza inițială %s\n",
+             (unsigned)kControlPrio, (unsigned)kOutputPrio, (unsigned)kSporadicPrio, PHASE_NAMES[CAR_GREEN]);
+    print_line(line);
+    xTaskCreate(control_task, "control", kStackBytes, NULL, kControlPrio, NULL);
+    xTaskCreate(output_task, "output", kStackBytes, NULL, kOutputPrio, NULL);
+    xTaskCreate(sporadic_task, "sporadic", kStackBytes, NULL, kSporadicPrio, NULL);
+    attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), button_isr, FALLING);
 }
 
 void loop() {
